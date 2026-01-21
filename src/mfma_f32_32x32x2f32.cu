@@ -1,0 +1,100 @@
+#include <hip/hip_runtime.h>
+
+#include <vector>
+#include <cmath>
+#include <cstdio>
+
+#include "test_common.h"
+
+#define HIP_CHECK(cmd) do { \
+    hipError_t _e = (cmd); \
+    if (_e != hipSuccess) { \
+        std::printf("HIP error %s:%d: %s\n", __FILE__, __LINE__, hipGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+using fp32x16_t = __attribute__((vector_size(16 * sizeof(float)))) float;
+
+__global__ void
+mfma_fp32_32x32x2_fp32(const float* A, const float* B, float* C) {
+    float a_reg;
+    float b_reg;
+    fp32x16_t c_reg{};
+
+    const float* ldg_a_ptr = A + threadIdx.x / 32 + 2 * (threadIdx.x % 32);
+    const float* ldg_b_ptr = B + threadIdx.x % 32 + (threadIdx.x / 32) * 32;
+
+    a_reg = *ldg_a_ptr;
+    b_reg = *ldg_b_ptr;
+
+    c_reg = __builtin_amdgcn_mfma_f32_32x32x2f32(a_reg, b_reg, c_reg, 0, 0, 0);
+
+    for (int i = 0; i < 4; i++) {
+        C[threadIdx.x % 32 + (threadIdx.x / 32) * 4 * 32 + i * 32 * 8]          = c_reg[i * 4];
+        C[threadIdx.x % 32 + (threadIdx.x / 32) * 4 * 32 + 32 * 1 + i * 32 * 8] = c_reg[i * 4 + 1];
+        C[threadIdx.x % 32 + (threadIdx.x / 32) * 4 * 32 + 32 * 2 + i * 32 * 8] = c_reg[i * 4 + 2];
+        C[threadIdx.x % 32 + (threadIdx.x / 32) * 4 * 32 + 32 * 3 + i * 32 * 8] = c_reg[i * 4 + 3];
+    }
+}
+
+static void cpu_gemm_32x32x2(const float* A, const float* B, float* C) {
+    // A: [32,2] row-major; B: [2,32] row-major; C: [32,32] row-major
+    for (int m = 0; m < 32; m++) {
+        for (int n = 0; n < 32; n++) {
+            float acc = 0.0f;
+            for (int k = 0; k < 2; k++) {
+                acc += A[m * 2 + k] * B[k * 32 + n];
+            }
+            C[m * 32 + n] = acc;
+        }
+    }
+}
+
+TestResult run_test_mfma_f32_32x32x2f32() {
+    TestResult r{};
+    r.name = "mfma_f32_32x32x2f32";
+    r.total = 32 * 32;
+
+    std::vector<float> hA(32 * 2);
+    std::vector<float> hB(2 * 32);
+    std::vector<float> hC(32 * 32, 0.0f);
+    std::vector<float> hRef(32 * 32, 0.0f);
+
+    for (int i = 0; i < (int)hA.size(); i++) hA[i] = (float)((i % 7) - 3) * 0.25f;
+    for (int i = 0; i < (int)hB.size(); i++) hB[i] = (float)((i % 5) - 2) * 0.5f;
+
+    cpu_gemm_32x32x2(hA.data(), hB.data(), hRef.data());
+
+    float *dA = nullptr, *dB = nullptr, *dC = nullptr;
+    HIP_CHECK(hipMalloc(&dA, hA.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dB, hB.size() * sizeof(float)));
+    HIP_CHECK(hipMalloc(&dC, hC.size() * sizeof(float)));
+
+    HIP_CHECK(hipMemcpy(dA, hA.data(), hA.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dB, hB.data(), hB.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemset(dC, 0, hC.size() * sizeof(float)));
+
+    dim3 block(64);
+    dim3 grid(1);
+    hipLaunchKernelGGL(mfma_fp32_32x32x2_fp32, grid, block, 0, 0, dA, dB, dC);
+    HIP_CHECK(hipDeviceSynchronize());
+
+    HIP_CHECK(hipMemcpy(hC.data(), dC, hC.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    double max_abs = 0.0;
+    int bad = 0;
+    for (int i = 0; i < 32 * 32; i++) {
+        double diff = std::fabs((double)hC[i] - (double)hRef[i]);
+        if (diff > max_abs) max_abs = diff;
+        if (diff > 1e-3) bad++;
+    }
+
+    r.max_abs_diff = max_abs;
+    r.bad = bad;
+
+    HIP_CHECK(hipFree(dA));
+    HIP_CHECK(hipFree(dB));
+    HIP_CHECK(hipFree(dC));
+    return r;
+}
